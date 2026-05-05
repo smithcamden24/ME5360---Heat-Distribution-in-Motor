@@ -1,0 +1,220 @@
+clear; clc;
+
+%% USER INPUTS
+
+% THERMAL BOUNDARY CONDITIONS
+BC.Tamb  = 300;   % Ambient temperature [K]
+BC.Tinf0 = 300;   % Inlet air temperature [K]
+
+% GEOMETRY
+G.D_rot    = 1.0;    % Rotor outer diameter [m]
+G.D_magnet = 0.96;   % Magnet outer diameter [m]
+G.D_shaft  = 0.5;    % Shaft diameter [m]
+G.D_stator = 1.2;    % Stator diameter [m]
+G.D_drive  = 1.2;    % Drive disk diameter [m]
+
+G.L  = 0.5;   % Region 1 length [m]
+G.L1 = 0.7;   % End of Section 2 [m]
+G.L2 = 0.75;   % End of Section 3 [m]
+
+% MATERIAL PROPERTIES
+M.k_bind  = 10.0;   % Thermal conductivity of binder [W/m·K]
+M.k_air   = 0.03;   % Thermal conductivity of air [W/m·K]
+M.k_shaft = 15.0;   % Thermal conductivity of shaft [W/m·K]
+M.rho = 1.2;        % Air density [kg/m^3]
+M.mu  = 1.8e-5;     % Dynamic viscosity of air [Pa·s]
+M.cp  = 1005;       % Specific heat of air [J/kg·K]
+M.w = 10.0;         % Shaft angular velocity [rad/s]    
+
+% CONTACT RESISTANCES
+
+R_c1 = 0.01;   % Contact resistance (shaft to magnet) [K/W]
+R_c2 = 0.01;   % Contact resistance (magnet to binding) [K/W]  
+
+% HEAT INPUT
+Q = 1000;       % Heat generation [W]
+
+% FLOW
+V = 0.1;   % Air velocity [m/s]
+
+%% DERIVED QUANTITIES
+
+g = (G.D_stator - G.D_rot)/2;
+A_gap = pi/4 * (G.D_stator^2 - G.D_rot^2);
+m_dot = M.rho * V * A_gap;
+
+A_cs = pi*(G.D_shaft/2)^2;
+
+%% CONVECTION (AIR GAP)
+D_h = 2*g;
+
+Re_gap = M.rho * V * D_h / M.mu;
+Pr     = (M.cp * M.mu) / M.k_air;
+
+Nu = 0.023 * Re_gap^0.8 * Pr^0.4;
+h1 = max(Nu * M.k_air / D_h, 20);
+
+%% RADII + RESISTANCES
+r_shaft = G.D_shaft/2;
+r_mag   = G.D_magnet/2;
+r_rot   = G.D_rot/2;
+
+R_in = R_c1 / (2*pi*r_shaft);
+
+R_out = R_c2/(2*pi*r_rot) + log(r_rot/r_mag)/(2*pi*M.k_bind) + 1/(h1*2*pi*r_rot);
+
+%% SECTION 2 CONVECTION (SHAFT)
+Pr2 = (M.cp*M.mu)/M.k_air;
+Re2 = M.rho*M.w*(G.D_shaft/2)*G.D_shaft/M.mu;
+
+Nu2 = 0.332*sqrt(Re2)*Pr2^(1/3);
+h2  = Nu2*M.k_air/G.D_shaft;
+
+%% PARAMETERS
+p.k     = M.k_shaft;
+p.A     = A_cs;
+p.qppp  = Q/(A_cs*G.L);
+
+p.R_out = R_out;
+p.R_in  = R_in;
+
+p.mdot  = m_dot;
+p.cp    = M.cp;
+
+p.Tinf0 = BC.Tinf0;
+p.Tamb  = BC.Tamb;
+
+p.h2    = h2;
+p.G     = G;
+
+%% SOLVE FOR SHAFT TEMPERATURE
+Tshaft = fzero(@(Ts) shaft_balance(Ts,p,BC,G), 350);
+p.Tshaft = Tshaft;
+
+fprintf('Solved shaft temperature = %.2f K\n', Tshaft);
+
+%% REGION 1
+solinit = bvpinit(linspace(0,G.L,50), [340; 0; BC.Tinf0]);
+
+sol = bvp4c(@(z,y) region1_odes(z,y,p), @(ya,yb) region1_bc(ya,yb,p), solinit);
+
+z1 = linspace(0,G.L,200);
+Y1 = deval(sol,z1);
+
+T1    = Y1(1,:);
+Tinf1 = Y1(3,:);
+
+T_L = T1(end);
+
+%% SECTION 2 (SHAFT)
+P_shaft = pi*G.D_shaft;
+m2 = sqrt((h2*P_shaft)/(M.k_shaft*A_cs));
+
+z2 = linspace(G.L,G.L1,100);
+x2 = z2 - G.L;
+L2 = G.L1 - G.L;
+
+Tb   = T_L;
+Tinf = BC.Tamb;
+
+theta_b = Tb - Tinf;
+
+theta_L1 = theta_b / (cosh(m2*L2) + (h2/(m2*p.k))*sinh(m2*L2));
+T_L1 = theta_L1 + Tinf;
+
+T2 = (((T_L1 - Tinf)/(Tb - Tinf)).*sinh(m2*x2) + sinh(m2*(L2 - x2)))./sinh(m2*L2) .* (Tb - Tinf) + Tinf;
+
+%% SECTION 3 (DRIVE DISK)
+A_drive = pi*(G.D_drive/2)^2;
+P_drive = pi*G.D_drive;
+
+m3 = sqrt((h2*P_drive)/(M.k_shaft*A_drive));
+
+z3 = linspace(G.L1,G.L2,100);
+x3 = z3 - G.L1;
+L3 = G.L2 - G.L1;
+
+T3 = Tinf + (T_L1 - Tinf).* ...
+     (cosh(m3*(L3 - x3)) ./ cosh(m3*L3));
+
+%% PLOT
+figure;
+plot(z1,T1,'LineWidth',5); hold on;
+plot(z1,Tinf1,'--','LineWidth',5);
+plot(z2,T2,'LineWidth',5);
+plot(z3,T3,'LineWidth',5);
+
+xlabel('z (m)', 'FontSize', 28);
+ylabel('Temperature (K)', 'FontSize', 28);
+title('Thermal Model of Motor System', 'FontSize', 32);
+legend('Magnet','Air','Shaft','Drive', 'FontSize', 24);
+set(gca, 'FontSize', 16);  % sets axis tick labels
+grid on;
+
+%% SHAFT BALANCE
+%Adjusts shaft temperature until balanced by forcing regions 1, 2, and 3 to
+%converge given an initial guess.
+function r = shaft_balance(Ts,p,BC,G)
+
+p.Tshaft = Ts;
+
+solinit = bvpinit(linspace(0,G.L,50), [340; 0; BC.Tinf0]);
+
+sol = bvp4c(@(z,y) region1_odes(z,y,p), ...
+            @(ya,yb) region1_bc(ya,yb,p), ...
+            solinit);
+
+Y_L = deval(sol, G.L);
+
+T_L = Y_L(1);
+
+q_in = (T_L - Ts) / p.R_in;
+
+P = pi*G.D_shaft;
+m = sqrt((p.h2*P)/(p.k*p.A));
+Lfin = G.L1 - G.L;
+
+q_out = p.k*p.A*m*(Ts - BC.Tamb)*tanh(m*Lfin);
+
+r = q_in - q_out;
+
+end
+
+%% ODE
+% Solves system in section one with the definition of an adiabatic fin at
+% z=0
+function dydz = region1_odes(~,y,p)
+
+T    = y(1);
+dTdz = y(2);
+Tinf = y(3);
+
+dydz = zeros(3,1);
+
+dydz(1) = dTdz;
+
+dydz(2) = ( ...
+    (T - Tinf)/(p.k*pi*p.A*p.R_out) + ...
+    (T - p.Tshaft)/(p.k*pi*p.A*p.R_in) - ...
+    p.qppp/p.k );
+
+dydz(3) = (T - Tinf)/(p.mdot*p.cp*p.R_out);
+
+end
+
+%% BOUNDARY CONDITIONS
+
+% ya = values at z = 0
+% yb = values at z = L
+% ya(2) = 0,  dT/dz at z = 0 (adiabatic inlet, no axial heat flow)
+% ya(3) = Tinf0, inlet air temperature is specified
+% yb(2) = 0, dT/dz at z = L (no axial conduction leaving Region 1)
+function res = region1_bc(ya,yb,p)
+
+res = [
+    ya(2)
+    ya(3) - p.Tinf0
+    yb(2)
+];
+
+end
